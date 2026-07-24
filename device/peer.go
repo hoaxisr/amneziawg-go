@@ -25,6 +25,8 @@ type Peer struct {
 	rxBytes           atomic.Uint64  // bytes received from peer
 	lastHandshakeNano atomic.Int64   // nano seconds since epoch
 
+	queuedOutboundPackets atomic.Int32 // staged+outbound backlog fed via InputPackets, bounded by maxQueuedInputPackets
+
 	endpoint struct {
 		sync.Mutex
 		val            conn.Endpoint
@@ -194,6 +196,7 @@ func (peer *Peer) Start() {
 	// reset routine state
 	peer.stopping.Wait()
 	peer.stopping.Add(2)
+	peer.queuedOutboundPackets.Store(0)
 
 	peer.handshake.mutex.Lock()
 	peer.handshake.lastSentHandshake = time.Now().Add(-(peer.device.rekeyMinTimeout() + time.Second))

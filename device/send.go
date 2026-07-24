@@ -93,6 +93,11 @@ func (peer *Peer) SendKeepalive() {
 		elemsContainer.elems = append(elemsContainer.elems, elem)
 		select {
 		case peer.queue.staged <- elemsContainer:
+			// StagePackets is bypassed here, so account for the staged
+			// container ourselves; the consume paths decrement it by
+			// len(elems). Without this the keepalive drives
+			// queuedOutboundPackets negative and disables the InputPackets cap.
+			peer.queuedOutboundPackets.Add(int32(len(elemsContainer.elems)))
 			peer.device.log.Verbosef("%v - Sending keepalive packet", peer)
 		default:
 			peer.device.PutMessageBuffer(elem.buffer)
@@ -414,7 +419,93 @@ func (device *Device) RoutineReadFromTUN() {
 	}
 }
 
+// maxQueuedInputPackets bounds the staged+outbound backlog of a peer fed via
+// InputPackets. Injected packets beyond it are dropped before they are copied
+// into pooled message buffers, like a full qdisc: injection has no flow
+// control, and the queues are bounded in containers (up to a full batch each),
+// so without this cap a flood is buffered instead of dropped.
+const maxQueuedInputPackets = 2048
+
+// InputPacketRef references one IP packet destined for a peer, together with
+// the peer selector (its destination IP). PacketSlices may be a single slice or
+// a scattered packet; they are concatenated into one pooled buffer.
+type InputPacketRef struct {
+	Destination  []byte
+	PacketSlices [][]byte
+}
+
+// InputPackets injects raw IP packets into the tunnel as if RoutineReadFromTUN
+// had read them from the tun device: each is routed to a peer by destination,
+// copied into a pooled message buffer at the RoutineReadFromTUN content offset
+// (MessageTransportHeaderSize + Sx transport padding), and staged for the
+// normal encrypt/send path. Packets whose destination
+// matches no peer are returned unmatched (the caller may answer them, e.g. with
+// an ICMP unreachable). Injected packets beyond maxQueuedInputPackets per peer
+// are dropped.
+func (device *Device) InputPackets(packets []*InputPacketRef) []*InputPacketRef {
+	var unmatched []*InputPacketRef
+	elemsByPeer := make(map[*Peer][]*QueueOutboundElementsContainer, len(packets))
+	for _, packetRef := range packets {
+		peer := device.allowedips.Lookup(packetRef.Destination)
+		if peer == nil {
+			unmatched = append(unmatched, packetRef)
+			continue
+		}
+		if peer.queuedOutboundPackets.Load() >= maxQueuedInputPackets {
+			continue
+		}
+		var totalLength int
+		for _, packetSlice := range packetRef.PacketSlices {
+			totalLength += len(packetSlice)
+		}
+		// amneziawg keeps a fixed *[MaxMessageSize]byte buffer laid out as
+		// [Sx front padding | transport header | content]. RoutineReadFromTUN
+		// writes content at MessageTransportHeaderSize + paddings.transport;
+		// RoutineEncryption then appends trailing content padding (up to the
+		// configured content-padding multiple) and the AEAD tag in place.
+		// Reserve room for all of it so nothing runs past the buffer.
+		padding := int(device.paddings.transport.Load())
+		requiredLength := padding + MessageTransportHeaderSize + totalLength + device.maxContentPadding() + chacha20poly1305.Overhead
+		if requiredLength > MaxMessageSize {
+			continue
+		}
+		elem := device.NewOutboundElement()
+		elem.padding = uint32(padding)
+		packet := elem.buffer[MessageTransportHeaderSize+padding:]
+		var n int
+		for _, packetSlice := range packetRef.PacketSlices {
+			n += copy(packet[n:], packetSlice)
+		}
+		elem.packet = packet[:n]
+		containers := elemsByPeer[peer]
+		if len(containers) == 0 || len(containers[len(containers)-1].elems) >= conn.IdealBatchSize {
+			containers = append(containers, device.GetOutboundElementsContainer())
+			elemsByPeer[peer] = containers
+		}
+		elemsForPeer := containers[len(containers)-1]
+		elemsForPeer.elems = append(elemsForPeer.elems, elem)
+	}
+	for peer, containers := range elemsByPeer {
+		if peer.isRunning.Load() {
+			for _, elemsForPeer := range containers {
+				peer.StagePackets(elemsForPeer)
+			}
+			peer.SendStagedPackets()
+		} else {
+			for _, elemsForPeer := range containers {
+				for _, elem := range elemsForPeer.elems {
+					device.PutMessageBuffer(elem.buffer)
+					device.PutOutboundElement(elem)
+				}
+				device.PutOutboundElementsContainer(elemsForPeer)
+			}
+		}
+	}
+	return unmatched
+}
+
 func (peer *Peer) StagePackets(elems *QueueOutboundElementsContainer) {
+	peer.queuedOutboundPackets.Add(int32(len(elems.elems)))
 	for {
 		select {
 		case peer.queue.staged <- elems:
@@ -423,6 +514,7 @@ func (peer *Peer) StagePackets(elems *QueueOutboundElementsContainer) {
 		}
 		select {
 		case tooOld := <-peer.queue.staged:
+			peer.queuedOutboundPackets.Add(-int32(len(tooOld.elems)))
 			for _, elem := range tooOld.elems {
 				peer.device.PutMessageBuffer(elem.buffer)
 				peer.device.PutOutboundElement(elem)
@@ -471,6 +563,8 @@ top:
 			elemsContainer.elems = elemsContainer.elems[:i]
 
 			if elemsContainerOOO != nil {
+				// Already counted at their original staging; StagePackets will count them again.
+				peer.queuedOutboundPackets.Add(-int32(len(elemsContainerOOO.elems)))
 				peer.StagePackets(elemsContainerOOO) // XXX: Out of order, but we can't front-load go chans
 			}
 
@@ -484,6 +578,7 @@ top:
 				peer.queue.outbound.c <- elemsContainer
 				peer.device.queue.encryption.c <- elemsContainer
 			} else {
+				peer.queuedOutboundPackets.Add(-int32(len(elemsContainer.elems)))
 				for _, elem := range elemsContainer.elems {
 					peer.device.PutMessageBuffer(elem.buffer)
 					peer.device.PutOutboundElement(elem)
@@ -504,6 +599,7 @@ func (peer *Peer) FlushStagedPackets() {
 	for {
 		select {
 		case elemsContainer := <-peer.queue.staged:
+			peer.queuedOutboundPackets.Add(-int32(len(elemsContainer.elems)))
 			for _, elem := range elemsContainer.elems {
 				peer.device.PutMessageBuffer(elem.buffer)
 				peer.device.PutOutboundElement(elem)
@@ -572,6 +668,20 @@ func (peer *Peer) randomTrailer(packetSize int) int {
 		return 0
 	}
 	return int(fastrandn(uint32(udpWindow - packetSize)))
+}
+
+// maxContentPadding returns an upper bound on the trailing content padding that
+// RoutineEncryption may append to a packet, so InputPackets can reserve room for
+// it in the fixed message buffer. With no content-padding range configured the
+// padding rounds the packet up to PaddingMultiple (adds < PaddingMultiple bytes).
+// Otherwise a fixed addition is picked from [lo, hi] (capped to the MTU headroom
+// in RoutineEncryption), so hi bounds that branch.
+func (device *Device) maxContentPadding() int {
+	addition := device.contentPaddingAddition.Load()
+	if addition.IsZero() {
+		return PaddingMultiple
+	}
+	return int(addition.Hi())
 }
 
 /* Encrypts the elements in the queue
@@ -672,6 +782,7 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 			// TODO: rework peer shutdown order to ensure
 			// that we never accidentally keep timers alive longer than necessary.
 			elemsContainer.Lock()
+			peer.queuedOutboundPackets.Add(-int32(len(elemsContainer.elems)))
 			for _, elem := range elemsContainer.elems {
 				device.PutMessageBuffer(elem.buffer)
 				device.PutOutboundElement(elem)
@@ -696,6 +807,7 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 		if dataSent {
 			peer.timersDataSent()
 		}
+		peer.queuedOutboundPackets.Add(-int32(len(elemsContainer.elems)))
 
 		for _, elem := range elemsContainer.elems {
 			device.PutMessageBuffer(elem.buffer)
