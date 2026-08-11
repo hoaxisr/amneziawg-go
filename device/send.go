@@ -133,6 +133,8 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 
 	peer.device.log.Verbosef("%v - Sending handshake initiation", peer)
 
+	candidates := peer.resolveEndpoints()
+
 	msg, err := peer.device.CreateMessageInitiation(peer)
 	if err != nil {
 		peer.device.log.Errorf("%v - Failed to create initiation message: %v", peer, err)
@@ -179,7 +181,13 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	rand.Read(trailer)
 
 	sendBuffer = append(sendBuffer, buf)
-	err = peer.SendBuffers(sendBuffer)
+	if len(candidates) > 0 {
+		// Junk packets stay in the same batch: they must precede the
+		// initiation on every endpoint they are sent to.
+		err = peer.sendHandshakeBuffers(sendBuffer, candidates)
+	} else {
+		err = peer.SendBuffers(sendBuffer)
+	}
 	if err != nil {
 		peer.device.log.Errorf("%v - Failed to send handshake initiation: %v", peer, err)
 	}

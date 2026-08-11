@@ -390,6 +390,12 @@ func (device *Device) BatchSize() int {
 	return size
 }
 
+// AllowedIPs exposes the peer allowed-ips trie, so that embedders can resolve
+// a destination address to its peer without reaching into the struct.
+func (device *Device) AllowedIPs() *AllowedIPs {
+	return &device.allowedips
+}
+
 func (device *Device) LookupPeer(pk NoisePublicKey) *Peer {
 	device.peers.RLock()
 	defer device.peers.RUnlock()
