@@ -474,7 +474,7 @@ func (device *Device) InputPackets(packets []*InputPacketRef) []*InputPacketRef 
 		// configured content-padding multiple) and the AEAD tag in place.
 		// Reserve room for all of it so nothing runs past the buffer.
 		padding := int(device.paddings.transport.Load())
-		requiredLength := padding + MessageTransportHeaderSize + totalLength + device.maxContentPadding() + chacha20poly1305.Overhead
+		requiredLength := padding + MessageTransportHeaderSize + totalLength + device.maxContentPadding(peer) + chacha20poly1305.Overhead
 		if requiredLength > MaxMessageSize {
 			continue
 		}
@@ -680,17 +680,23 @@ func (peer *Peer) randomTrailer(packetSize int) int {
 }
 
 // maxContentPadding returns an upper bound on the trailing content padding that
-// RoutineEncryption may append to a packet, so InputPackets can reserve room for
-// it in the fixed message buffer. With no content-padding range configured the
-// padding rounds the packet up to PaddingMultiple (adds < PaddingMultiple bytes).
-// Otherwise a fixed addition is picked from [lo, hi] (capped to the MTU headroom
-// in RoutineEncryption), so hi bounds that branch.
-func (device *Device) maxContentPadding() int {
+// RoutineEncryption may append to a packet for this peer, so InputPackets can
+// reserve room for it in the fixed message buffer. RoutineEncryption picks its
+// source in this order, and the bound follows the same order:
+//   - a configured ContentPaddingAddition range: a fixed addition is picked from
+//     [lo, hi] (capped to the MTU headroom there), so hi bounds that branch;
+//   - random trailers: bounded by the peer's udp window, since the trailer is
+//     drawn so the whole datagram stays inside that window;
+//   - otherwise the packet is rounded up to PaddingMultiple.
+func (device *Device) maxContentPadding(peer *Peer) int {
 	addition := device.contentPaddingAddition.Load()
-	if addition.IsZero() {
-		return PaddingMultiple
+	if !addition.IsZero() {
+		return int(addition.Hi())
 	}
-	return int(addition.Hi())
+	if device.randomTrailers.Load() {
+		return int(peer.udpWindow.Load())
+	}
+	return PaddingMultiple
 }
 
 /* Encrypts the elements in the queue

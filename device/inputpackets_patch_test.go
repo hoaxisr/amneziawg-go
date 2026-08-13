@@ -34,7 +34,9 @@ func TestMaxContentPadding(t *testing.T) {
 				}
 				d.contentPaddingAddition.Store(r)
 			}
-			if got := d.maxContentPadding(); got != c.want {
+			// randomTrailers is off on a bare Device, so the peer's udp
+			// window is never read and an empty peer is enough here.
+			if got := d.maxContentPadding(&Peer{}); got != c.want {
 				t.Fatalf("maxContentPadding() = %d, want %d", got, c.want)
 			}
 		})
@@ -53,7 +55,7 @@ func TestMaxContentPadding(t *testing.T) {
 			maxAdded = add
 		}
 	}
-	if bound := d.maxContentPadding(); bound < maxAdded {
+	if bound := d.maxContentPadding(&Peer{}); bound < maxAdded {
 		t.Fatalf("maxContentPadding()=%d < real max added %d", bound, maxAdded)
 	}
 }
