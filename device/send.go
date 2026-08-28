@@ -678,7 +678,7 @@ func (peer *Peer) randomTrailer(packetSize int) int {
 // reserve room for it in the fixed message buffer. RoutineEncryption picks its
 // source in this order, and the bound follows the same order:
 //   - a configured ContentPaddingAddition range: a fixed addition is picked from
-//     [lo, hi] (capped to the MTU headroom there), so hi bounds that branch;
+//     [lo, hi] (capped to the peer's udp window there), so hi bounds that branch;
 //   - random trailers: bounded by the peer's udp window, since the trailer is
 //     drawn so the whole datagram stays inside that window;
 //   - otherwise the packet is rounded up to PaddingMultiple.

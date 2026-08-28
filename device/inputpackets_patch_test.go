@@ -49,13 +49,15 @@ func TestMaxContentPadding(t *testing.T) {
 		t.Fatalf("FromString(%q): %v", "0-8", err)
 	}
 	d.contentPaddingAddition.Store(r)
+	p := &Peer{device: d}
+	p.udpWindow.Store(DefaultUdpWindow)
 	maxAdded := 0
 	for i := 0; i < 256; i++ {
-		if add := d.randomPaddingAddition(64, 0); add > maxAdded {
+		if add := p.randomPaddingAddition(64); add > maxAdded {
 			maxAdded = add
 		}
 	}
-	if bound := d.maxContentPadding(&Peer{}); bound < maxAdded {
+	if bound := d.maxContentPadding(p); bound < maxAdded {
 		t.Fatalf("maxContentPadding()=%d < real max added %d", bound, maxAdded)
 	}
 }
