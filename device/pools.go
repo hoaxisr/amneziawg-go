@@ -7,6 +7,8 @@ package device
 
 import (
 	"sync"
+
+	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
 )
 
 type WaitPool struct {
@@ -52,7 +54,7 @@ func (device *Device) PopulatePools() {
 		return &QueueInboundElementsContainer{elems: s}
 	})
 	device.pool.outboundElementsContainer = NewWaitPool(PreallocatedBuffersPerPool, func() any {
-		s := make([]*QueueOutboundElement, 0, device.BatchSize())
+		s := make([]*QueueOutboundElement, 0, max(device.BatchSize(), conn.IdealBatchSize))
 		return &QueueOutboundElementsContainer{elems: s}
 	})
 	device.pool.messageBuffers = NewWaitPool(PreallocatedBuffersPerPool, func() any {

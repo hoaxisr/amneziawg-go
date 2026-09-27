@@ -93,11 +93,7 @@ func (peer *Peer) SendKeepalive() {
 		elemsContainer.elems = append(elemsContainer.elems, elem)
 		select {
 		case peer.queue.staged <- elemsContainer:
-			// StagePackets is bypassed here, so account for the staged
-			// container ourselves; the consume paths decrement it by
-			// len(elems). Without this the keepalive drives
-			// queuedOutboundPackets negative and disables the InputPackets cap.
-			peer.queuedOutboundPackets.Add(int32(len(elemsContainer.elems)))
+			peer.stagedPackets.Add(1)
 			peer.device.log.Verbosef("%v - Sending keepalive packet", peer)
 		default:
 			peer.device.PutMessageBuffer(elem.buffer)
@@ -422,12 +418,10 @@ func (device *Device) RoutineReadFromTUN() {
 	}
 }
 
-// maxQueuedInputPackets bounds the staged+outbound backlog of a peer fed via
-// InputPackets. Injected packets beyond it are dropped before they are copied
-// into pooled message buffers, like a full qdisc: injection has no flow
-// control, and the queues are bounded in containers (up to a full batch each),
-// so without this cap a flood is buffered instead of dropped.
-const maxQueuedInputPackets = 2048
+const (
+	maxStagedPackets         = 128
+	maxQueuedOutboundPackets = 1024
+)
 
 // InputPacketRef references one IP packet destined for a peer, together with
 // the peer selector (its destination IP). PacketSlices may be a single slice or
@@ -437,52 +431,54 @@ type InputPacketRef struct {
 	PacketSlices [][]byte
 }
 
-// InputPackets injects raw IP packets into the tunnel as if RoutineReadFromTUN
-// had read them from the tun device: each is routed to a peer by destination,
-// copied into a pooled message buffer at the RoutineReadFromTUN content offset
-// (MessageTransportHeaderSize + Sx transport padding), and staged for the
-// normal encrypt/send path. Packets whose destination
-// matches no peer are returned unmatched (the caller may answer them, e.g. with
-// an ICMP unreachable). Injected packets beyond maxQueuedInputPackets per peer
-// are dropped.
+// newInputElement copies an injected packet into a pooled message buffer at
+// the RoutineReadFromTUN content offset. amneziawg keeps a fixed
+// *[MaxMessageSize]byte buffer laid out as [Sx front padding | transport
+// header | content]; RoutineEncryption then appends trailing content padding
+// (up to the configured content-padding multiple) and the AEAD tag in place.
+// Room for all of it is reserved so nothing runs past the buffer.
+func (device *Device) newInputElement(peer *Peer, packetSlices ...[]byte) *QueueOutboundElement {
+	var totalLength int
+	for _, packetSlice := range packetSlices {
+		totalLength += len(packetSlice)
+	}
+	padding := int(device.paddings.transport.Load())
+	requiredLength := padding + MessageTransportHeaderSize + totalLength + device.maxContentPadding(peer) + chacha20poly1305.Overhead
+	if requiredLength > MaxMessageSize {
+		return nil
+	}
+	elem := device.NewOutboundElement()
+	elem.padding = uint32(padding)
+	packet := elem.buffer[MessageTransportHeaderSize+padding:]
+	var n int
+	for _, packetSlice := range packetSlices {
+		n += copy(packet[n:], packetSlice)
+	}
+	elem.packet = packet[:n]
+	return elem
+}
+
+// InputPackets injects whole IP packets without waiting: packets for a peer
+// whose pipeline is full are dropped. Packets matching no peer are returned
+// (the caller may answer them, e.g. with an ICMP unreachable).
 func (device *Device) InputPackets(packets []*InputPacketRef) []*InputPacketRef {
 	var unmatched []*InputPacketRef
-	batchSize := device.BatchSize()
-	elemsByPeer := make(map[*Peer][]*QueueOutboundElementsContainer, len(packets))
+	elemsByPeer := make(map[*Peer][]*QueueOutboundElementsContainer)
 	for _, packetRef := range packets {
 		peer := device.allowedips.Lookup(packetRef.Destination)
 		if peer == nil {
 			unmatched = append(unmatched, packetRef)
 			continue
 		}
-		if peer.queuedOutboundPackets.Load() >= maxQueuedInputPackets {
+		if peer.stagedPackets.Load() >= maxStagedPackets || peer.queuedOutboundPackets.Load() >= maxQueuedOutboundPackets {
 			continue
 		}
-		var totalLength int
-		for _, packetSlice := range packetRef.PacketSlices {
-			totalLength += len(packetSlice)
-		}
-		// amneziawg keeps a fixed *[MaxMessageSize]byte buffer laid out as
-		// [Sx front padding | transport header | content]. RoutineReadFromTUN
-		// writes content at MessageTransportHeaderSize + paddings.transport;
-		// RoutineEncryption then appends trailing content padding (up to the
-		// configured content-padding multiple) and the AEAD tag in place.
-		// Reserve room for all of it so nothing runs past the buffer.
-		padding := int(device.paddings.transport.Load())
-		requiredLength := padding + MessageTransportHeaderSize + totalLength + device.maxContentPadding(peer) + chacha20poly1305.Overhead
-		if requiredLength > MaxMessageSize {
+		elem := device.newInputElement(peer, packetRef.PacketSlices...)
+		if elem == nil {
 			continue
 		}
-		elem := device.NewOutboundElement()
-		elem.padding = uint32(padding)
-		packet := elem.buffer[MessageTransportHeaderSize+padding:]
-		var n int
-		for _, packetSlice := range packetRef.PacketSlices {
-			n += copy(packet[n:], packetSlice)
-		}
-		elem.packet = packet[:n]
 		containers := elemsByPeer[peer]
-		if len(containers) == 0 || len(containers[len(containers)-1].elems) >= batchSize {
+		if len(containers) == 0 || len(containers[len(containers)-1].elems) >= conn.IdealBatchSize {
 			containers = append(containers, device.GetOutboundElementsContainer())
 			elemsByPeer[peer] = containers
 		}
@@ -490,43 +486,117 @@ func (device *Device) InputPackets(packets []*InputPacketRef) []*InputPacketRef 
 		elemsForPeer.elems = append(elemsForPeer.elems, elem)
 	}
 	for peer, containers := range elemsByPeer {
-		if peer.isRunning.Load() {
-			for _, elemsForPeer := range containers {
-				peer.StagePackets(elemsForPeer)
-			}
-			peer.SendStagedPackets()
-		} else {
-			for _, elemsForPeer := range containers {
-				for _, elem := range elemsForPeer.elems {
-					device.PutMessageBuffer(elem.buffer)
-					device.PutOutboundElement(elem)
-				}
-				device.PutOutboundElementsContainer(elemsForPeer)
-			}
+		for _, elemsForPeer := range containers {
+			peer.stageInputPackets(elemsForPeer)
 		}
+		peer.SendStagedPackets()
 	}
 	return unmatched
 }
 
+// WritePackets injects whole IP packets routed to this peer, waiting while the
+// peer's encryption and transmission pipeline is full. Packets are dropped if
+// the peer stops or is still waiting for a handshake with a full staged queue.
+func (peer *Peer) WritePackets(packets [][]byte) {
+	device := peer.device
+	for len(packets) > 0 {
+		if !peer.waitOutboundSpace() {
+			return
+		}
+		batch := packets[:min(len(packets), conn.IdealBatchSize)]
+		packets = packets[len(batch):]
+		if peer.stagedPackets.Load() >= maxStagedPackets {
+			continue
+		}
+		elemsForPeer := device.GetOutboundElementsContainer()
+		for _, packet := range batch {
+			elem := device.newInputElement(peer, packet)
+			if elem != nil {
+				elemsForPeer.elems = append(elemsForPeer.elems, elem)
+			}
+		}
+		peer.stageInputPackets(elemsForPeer)
+		peer.SendStagedPackets()
+	}
+}
+
+func (peer *Peer) stageInputPackets(elemsForPeer *QueueOutboundElementsContainer) {
+	if len(elemsForPeer.elems) > 0 && peer.isRunning.Load() {
+		peer.StagePackets(elemsForPeer)
+		return
+	}
+	for _, elem := range elemsForPeer.elems {
+		peer.device.PutMessageBuffer(elem.buffer)
+		peer.device.PutOutboundElement(elem)
+	}
+	peer.device.PutOutboundElementsContainer(elemsForPeer)
+}
+
 func (peer *Peer) StagePackets(elems *QueueOutboundElementsContainer) {
-	peer.queuedOutboundPackets.Add(int32(len(elems.elems)))
+	peer.stagedPackets.Add(int32(len(elems.elems)))
 	for {
 		select {
 		case peer.queue.staged <- elems:
 			return
 		default:
-		}
-		select {
-		case tooOld := <-peer.queue.staged:
-			peer.queuedOutboundPackets.Add(-int32(len(tooOld.elems)))
-			for _, elem := range tooOld.elems {
-				peer.device.PutMessageBuffer(elem.buffer)
-				peer.device.PutOutboundElement(elem)
-			}
-			peer.device.PutOutboundElementsContainer(tooOld)
-		default:
+			peer.dropOldestStaged()
 		}
 	}
+}
+
+func (peer *Peer) dropOldestStaged() bool {
+	select {
+	case tooOld := <-peer.queue.staged:
+		peer.stagedPackets.Add(-int32(len(tooOld.elems)))
+		for _, elem := range tooOld.elems {
+			peer.device.PutMessageBuffer(elem.buffer)
+			peer.device.PutOutboundElement(elem)
+		}
+		peer.device.PutOutboundElementsContainer(tooOld)
+		return true
+	default:
+		return false
+	}
+}
+
+func (peer *Peer) waitOutboundSpace() bool {
+	for {
+		if !peer.isRunning.Load() {
+			return false
+		}
+		if peer.queuedOutboundPackets.Load() < maxQueuedOutboundPackets {
+			return true
+		}
+		peer.outboundSpace.Lock()
+		if peer.outboundSpace.ready == nil {
+			peer.outboundSpace.ready = make(chan struct{})
+		}
+		ready := peer.outboundSpace.ready
+		peer.outboundSpace.Unlock()
+		if !peer.isRunning.Load() {
+			return false
+		}
+		if peer.queuedOutboundPackets.Load() < maxQueuedOutboundPackets {
+			return true
+		}
+		<-ready
+	}
+}
+
+func (peer *Peer) releaseOutboundPackets(count int) {
+	remaining := peer.queuedOutboundPackets.Add(-int32(count))
+	if remaining < maxQueuedOutboundPackets && remaining+int32(count) >= maxQueuedOutboundPackets {
+		peer.wakeOutboundWaiters()
+	}
+}
+
+func (peer *Peer) wakeOutboundWaiters() {
+	peer.outboundSpace.Lock()
+	if peer.outboundSpace.ready != nil {
+		close(peer.outboundSpace.ready)
+		peer.outboundSpace.ready = nil
+	}
+	peer.outboundSpace.Unlock()
 }
 
 func (peer *Peer) SendStagedPackets() {
@@ -545,6 +615,7 @@ top:
 		var elemsContainerOOO *QueueOutboundElementsContainer
 		select {
 		case elemsContainer := <-peer.queue.staged:
+			peer.stagedPackets.Add(-int32(len(elemsContainer.elems)))
 			i := 0
 			for _, elem := range elemsContainer.elems {
 				elem.peer = peer
@@ -567,8 +638,6 @@ top:
 			elemsContainer.elems = elemsContainer.elems[:i]
 
 			if elemsContainerOOO != nil {
-				// Already counted at their original staging; StagePackets will count them again.
-				peer.queuedOutboundPackets.Add(-int32(len(elemsContainerOOO.elems)))
 				peer.StagePackets(elemsContainerOOO) // XXX: Out of order, but we can't front-load go chans
 			}
 
@@ -579,10 +648,10 @@ top:
 
 			// add to parallel and sequential queue
 			if peer.isRunning.Load() {
+				peer.queuedOutboundPackets.Add(int32(len(elemsContainer.elems)))
 				peer.queue.outbound.c <- elemsContainer
 				peer.device.queue.encryption.c <- elemsContainer
 			} else {
-				peer.queuedOutboundPackets.Add(-int32(len(elemsContainer.elems)))
 				for _, elem := range elemsContainer.elems {
 					peer.device.PutMessageBuffer(elem.buffer)
 					peer.device.PutOutboundElement(elem)
@@ -600,18 +669,7 @@ top:
 }
 
 func (peer *Peer) FlushStagedPackets() {
-	for {
-		select {
-		case elemsContainer := <-peer.queue.staged:
-			peer.queuedOutboundPackets.Add(-int32(len(elemsContainer.elems)))
-			for _, elem := range elemsContainer.elems {
-				peer.device.PutMessageBuffer(elem.buffer)
-				peer.device.PutOutboundElement(elem)
-			}
-			peer.device.PutOutboundElementsContainer(elemsContainer)
-		default:
-			return
-		}
+	for peer.dropOldestStaged() {
 	}
 }
 
@@ -791,7 +849,7 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 			// TODO: rework peer shutdown order to ensure
 			// that we never accidentally keep timers alive longer than necessary.
 			elemsContainer.Lock()
-			peer.queuedOutboundPackets.Add(-int32(len(elemsContainer.elems)))
+			peer.releaseOutboundPackets(len(elemsContainer.elems))
 			for _, elem := range elemsContainer.elems {
 				device.PutMessageBuffer(elem.buffer)
 				device.PutOutboundElement(elem)
@@ -816,7 +874,7 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 		if dataSent {
 			peer.timersDataSent()
 		}
-		peer.queuedOutboundPackets.Add(-int32(len(elemsContainer.elems)))
+		peer.releaseOutboundPackets(len(elemsContainer.elems))
 
 		for _, elem := range elemsContainer.elems {
 			device.PutMessageBuffer(elem.buffer)

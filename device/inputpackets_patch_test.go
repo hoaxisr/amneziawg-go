@@ -5,7 +5,10 @@
 
 package device
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // TestMaxContentPadding checks that maxContentPadding is a true upper bound on
 // the trailing content padding RoutineEncryption can append under the AWG3
@@ -76,9 +79,9 @@ func newTestPoolDevice() *Device {
 }
 
 // TestSendKeepaliveCounterBalance verifies that SendKeepalive stages a container
-// while incrementing queuedOutboundPackets, so the later decrement on consume
-// nets to zero and the counter never goes negative (which would disable the
-// InputPackets cap).
+// while incrementing stagedPackets, so the later decrement on consume nets to
+// zero and the counter never goes negative (which would disable the
+// staged-queue cap of InputPackets and Peer.WritePackets).
 func TestSendKeepaliveCounterBalance(t *testing.T) {
 	d := newTestPoolDevice()
 	peer := &Peer{device: d}
@@ -89,21 +92,82 @@ func TestSendKeepaliveCounterBalance(t *testing.T) {
 	// and the staged keepalive container is left in the queue for us to drain.
 	for i := 0; i < 50; i++ {
 		peer.SendKeepalive()
-		if got := peer.queuedOutboundPackets.Load(); got < 0 {
+		if got := peer.stagedPackets.Load(); got < 0 {
 			t.Fatalf("counter went negative after SendKeepalive: %d", got)
 		}
 		// Exactly one keepalive container is staged (guard skips if staged != 0).
-		if got := peer.queuedOutboundPackets.Load(); got != 1 {
+		if got := peer.stagedPackets.Load(); got != 1 {
 			t.Fatalf("staged backlog = %d, want 1", got)
 		}
 		// Drain it the way the consume paths do (decrement by len(elems)).
 		peer.FlushStagedPackets()
-		if got := peer.queuedOutboundPackets.Load(); got != 0 {
+		if got := peer.stagedPackets.Load(); got != 0 {
 			t.Fatalf("counter after flush = %d, want 0", got)
 		}
 	}
 
-	if got := peer.queuedOutboundPackets.Load(); got != 0 {
+	if got := peer.stagedPackets.Load(); got != 0 {
 		t.Fatalf("final counter = %d, want 0", got)
+	}
+}
+
+// TestWritePacketsWaitsForOutboundSpace pins the backpressure contract of
+// Peer.WritePackets: with the outbound pipeline full it blocks instead of
+// dropping, and resumes once the pipeline drains below the cap.
+func TestWritePacketsWaitsForOutboundSpace(t *testing.T) {
+	d := newTestPoolDevice()
+	peer := &Peer{device: d}
+	peer.queue.staged = make(chan *QueueOutboundElementsContainer, QueueStagedSize)
+	peer.isRunning.Store(true)
+	peer.queuedOutboundPackets.Store(maxQueuedOutboundPackets)
+
+	done := make(chan struct{})
+	go func() {
+		peer.WritePackets([][]byte{make([]byte, 64)})
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("WritePackets returned while the outbound pipeline was full")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	peer.releaseOutboundPackets(1)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("WritePackets did not resume after outbound space was released")
+	}
+	// Device is down, so the packet stays staged for us to see.
+	if got := peer.stagedPackets.Load(); got != 1 {
+		t.Fatalf("staged packets = %d, want 1", got)
+	}
+	peer.FlushStagedPackets()
+}
+
+// TestWritePacketsReturnsOnStop: a writer blocked on a full pipeline must not
+// outlive the peer.
+func TestWritePacketsReturnsOnStop(t *testing.T) {
+	d := newTestPoolDevice()
+	peer := &Peer{device: d}
+	peer.queue.staged = make(chan *QueueOutboundElementsContainer, QueueStagedSize)
+	peer.isRunning.Store(true)
+	peer.queuedOutboundPackets.Store(maxQueuedOutboundPackets)
+
+	done := make(chan struct{})
+	go func() {
+		peer.WritePackets([][]byte{make([]byte, 64)})
+		close(done)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	peer.isRunning.Store(false)
+	peer.wakeOutboundWaiters()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("WritePackets stayed blocked after the peer stopped")
+	}
+	if got := peer.stagedPackets.Load(); got != 0 {
+		t.Fatalf("staged packets = %d, want 0", got)
 	}
 }

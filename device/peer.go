@@ -26,7 +26,12 @@ type Peer struct {
 	rxBytes           atomic.Uint64  // bytes received from peer
 	lastHandshakeNano atomic.Int64   // nano seconds since epoch
 
-	queuedOutboundPackets atomic.Int32 // staged+outbound backlog fed via InputPackets, bounded by maxQueuedInputPackets
+	stagedPackets         atomic.Int32
+	queuedOutboundPackets atomic.Int32
+	outboundSpace         struct {
+		sync.Mutex
+		ready chan struct{}
+	}
 
 	endpoint struct {
 		sync.Mutex
@@ -359,6 +364,7 @@ func (peer *Peer) Stop() {
 	if !peer.isRunning.Swap(false) {
 		return
 	}
+	peer.wakeOutboundWaiters()
 
 	peer.device.log.Verbosef("%v - Stopping", peer)
 
